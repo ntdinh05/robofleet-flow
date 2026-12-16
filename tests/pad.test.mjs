@@ -63,3 +63,11 @@ test('presses are named, with what they do', async () => {
   assert.equal(pressName(2), 'Circle: does nothing');
   assert.equal(pressName(40), 'Button 40: does nothing');
 });
+
+test('a motor fault says how to clear it', () => {
+  const d = describe(pad({ fault: 'FL motor controller lost' }));
+  assert.match(d.hint, /FL motor controller lost.*Cross, then Options/);
+  assert.deepEqual(d.next, ['cross']);
+  const stopped = describe(pad({ stopped: true, fault: 'FL motor controller lost' }));
+  assert.match(stopped.hint, /FL motor controller lost/);
+});

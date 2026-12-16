@@ -74,7 +74,7 @@ def test_replay_shows_the_pad_at_that_moment(tmp_path):
     assert pad['joy']['buttons'][5] == 1 and pad['stopped'] is False
     assert pad['asked'] == [0.5, 0.25]
     assert run.pad(6)['stopped'] is True and run.pad(6)['asked'] is None
-    assert run.pad(15) == {'joy': None, 'stopped': None, 'asked': None, 'sent': None}
+    assert all(run.pad(15)[k] is None for k in ('joy', 'stopped', 'asked', 'sent', 'distance'))
 
 
 @pytest.mark.skipif(not ROBOT.is_dir(), reason='needs the robot workspace')
@@ -108,3 +108,77 @@ def test_buttons_already_held_at_the_start_are_not_new_presses():
     p = Presses()
     p.update([0.0] * 8, [1] * 14)
     assert p.recent == []
+
+
+def log(node, text, level=20):
+    from rcl_interfaces.msg import Log
+    return Log(level=level, name=node, msg=text)
+
+
+def test_speed_setting_is_read_from_the_teleop_log():
+    from flow.live import RobotLog
+    r = RobotLog()
+    assert r.setting == [None, None]
+    r.add(log('ps4_teleop', 'Teleop ready  |  linear=0.50 m/s  angular=0.50 rad/s  publishing to x'))
+    assert r.setting == [0.5, 0.5]
+    r.add(log('ps4_teleop', 'Linear  speed -> 1.00 m/s'))
+    r.add(log('ps4_teleop', 'Angular speed -> 1.50 rad/s'))
+    assert r.setting == [1.0, 1.5]
+
+
+def test_speed_setting_is_learned_from_driving():
+    from flow.live import RobotLog
+    r = RobotLog()
+    r.drove([-1.0, 0.0], [0.0] * 8)
+    assert r.setting == [1.0, None]
+    r.drove([0.0, 0.75], [0.0, 0.0, 0.5, 1.0, 1.0, 0.0, 0.0, 0.0])
+    assert r.setting == [1.0, 1.5]
+
+
+def test_a_lost_motor_is_a_fault_until_cleared():
+    from flow.live import RobotLog
+    r = RobotLog()
+    r.add(log('diff_drive_controller', 'FL ODrive lost: idling the others', 40))
+    assert r.fault == 'FL motor controller lost'
+    r.add(log('diff_drive_controller', 'E-stop: motors idled', 30))
+    assert r.fault
+    r.add(log('diff_drive_controller', 'Lost-ODrive fault cleared: press Options to arm'))
+    assert r.fault is None
+
+
+def test_warnings_are_kept_newest_first_and_repeats_counted():
+    from flow.live import RobotLog
+    r = RobotLog()
+    for _ in range(3):
+        r.add(log('sensor', 'Arduino init failed', 30), '10:00:00')
+    r.add(log('chatty', 'all fine'), '10:00:01')
+    r.add(log('e_stop', 'E-STOP ENGAGED', 30), '10:00:02')  # the badge already says so
+    r.add(log('lidar', 'no scan', 40), '10:00:03')
+    assert [(w['node'], w['count'], w['time']) for w in r.warnings] == [
+        ('lidar', 1, '10:00:03'), ('sensor', 3, '10:00:00')]
+
+
+def test_pad_has_sensors_distance_and_speeds(tmp_path):
+    from sensor_msgs.msg import NavSatFix, Range
+    run = Run(make_run(
+        tmp_path / 'r', every(0.1, 0, 10, '/range/left_ultrasonic', lambda t: Range(range=0.4))
+        + every(0.1, 0, 10, '/range/center_ultrasonic', lambda t: Range(range=float('inf')))
+        + every(0.1, 0, 10, '/cmd_vel_mux', lambda t: drive(0.5))
+        + every(0.1, 0, 10, '/cmd_vel', lambda t: drive(0.5))
+        + every(0.5, 0, 10, '/gps/robot/fix', lambda t: NavSatFix(latitude=43.0, longitude=-78.8))
+        + every(0.5, 0, 10, '/gps/beacon/fix', lambda t: NavSatFix(
+            latitude=43.0 + 5 / 111195.0, longitude=-78.8))
+        + [(1, '/rosout', log('ps4_teleop', 'Linear  speed -> 1.00 m/s'))]))
+    pad = run.pad(5)
+    assert pad['range'] == {'left': 0.4, 'center': 'clear', 'right': None}
+    assert pad['distance'] == pytest.approx(5.0, abs=0.05)
+    assert pad['chosen'] == [0.5, 0.0] and pad['nav'] == [0.5, 0.0]
+    assert pad['setting'] == [1.0, None]
+    assert run.pad(0.5)['setting'] == [None, None]
+
+
+def test_chart_shows_no_motor_speed_while_the_e_stop_is_on(tmp_path):
+    run = Run(make_run(tmp_path / 'r', every(0.1, 0.01, 10, '/cmd_vel_safe', lambda t: drive(0.5))
+                       + every(0.05, 0, 10, '/e_stop', lambda t: Bool(data=t < 5))))
+    sent = run.series()['speed']['Sent to motors']
+    assert {v for t, v in sent if t < 4.9} == {0.0} and {v for t, v in sent if t > 5.1} == {0.5}

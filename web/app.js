@@ -258,6 +258,7 @@ function showDetails(id) {
   const openParams = panel.dataset.id === id && panel.querySelector('details')?.open;
   const scroll = panel.dataset.id === id ? panel.scrollTop : 0;
   panel.dataset.id = id ?? '';
+  $('side').classList.toggle('detailed', Boolean(item));
   panel.replaceChildren(...(!item ? intro() : id[0] === 'n' ? nodeDetails(item) : topicDetails(item)));
   if (openParams) panel.querySelector('details').open = true;
   panel.scrollTop = scroll;
@@ -427,6 +428,13 @@ function setUpMovement() {
   canvas.addEventListener('click', e => { if (!e.target.closest('.box') && !state.dragged) select(null); });
   window.addEventListener('resize', () => { if (!state.moved) fit(); });
   $('fit').onclick = fit;
+  $('view-menu').addEventListener('toggle', () => {
+    // Opens towards the left, unless the button has wrapped to where that runs off the page.
+    const menu = $('view-menu').querySelector('div');
+    menu.style.left = menu.style.right = '';
+    if (menu.getBoundingClientRect().left < 8) Object.assign(menu.style, { left: '0', right: 'auto' });
+  });
+  document.addEventListener('click', e => { if (!e.target.closest('#view-menu')) $('view-menu').open = false; });
 }
 
 // ---------------------------------------------------------------- recording

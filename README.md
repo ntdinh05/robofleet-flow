@@ -17,6 +17,21 @@ It needs ROS 2 Humble and nothing else: no npm, no build and no internet.
 - **Setup** picks which launch configuration to draw. **Watch** picks the running system: the robot (domain 0), or a simulation started with `scripts/sim.sh`.
 - **Save a file** in the workspace and the page updates in a second or two, listing what changed. Launch files, Python and C++ nodes, configs and shell scripts all count, and no rebuild is needed. If the code has an error, the last good graph stays up with the error above it.
 
+## Live data
+
+The strip under the header shows, about ten times a second:
+
+| | |
+|---|---|
+| **Speed to motors** | The command after the obstacle brake, or 0 while the e-stop is on. The chart compares it with what was asked for. |
+| **Speed setting** | What the D-pad has set. The robot doesn't publish it, so it appears once you drive or tap the D-pad. |
+| **In control** | Controller or navigation. It warns when an idle controller is overriding navigation. |
+| **In front** | Nearest distance-sensor reading. |
+| **Beacon** | Distance by GPS, when both positions are known. |
+| **Latest warning** | From the robot's log. Motor faults also show by the e-stop. |
+
+Speeds are commands, not measurements: nothing on the robot publishes real wheel speed or battery level.
+
 ## Controller and e-stop
 
 The badge at the top always says whether the e-stop is **STOPPED**, **RELEASED** or **unknown**. Click it to show or hide the controller, which lights up what is pressed on the real one, outlines what to press next, and lists what each button does.
@@ -59,7 +74,7 @@ That saves a hotspot without turning it on, allows the page to switch WiFi, and 
 
 It reads the workspace and never writes to it. Launch files are evaluated, but the nodes in them are never started. (A launch file is Python, so code at its top level does run.)
 
-The live view only subscribes. It has no publishers on robot topics, uses best-effort delivery so it can't hold a publisher back, runs at low priority, and stops about 10 seconds after the last browser tab closes.
+The live view only subscribes. It has no publishers on robot topics, uses best-effort delivery so it can't hold a publisher back (except for the log, which needs reliable delivery), runs at low priority, and stops about 10 seconds after the last browser tab closes.
 
 To notice follow mode, one small node (`_flow_recorder`) stays on the robot's domain while the viewer runs. Turn that off with `./run.sh --no-auto-record`. Recording uses `ros2 bag`, which subscribes to what it records and adds its own `rosbag2_recorder` node. Nothing here sends the robot commands.
 
@@ -79,6 +94,7 @@ The page can do two things besides look: record, and switch WiFi. The server onl
 | `flow/record.py` | Records runs, by itself or on request |
 | `flow/replay.py` | Reads a run: one moment, the events, the chart lines |
 | `flow/network.py`, `field/` | WiFi switching and its one-time setup |
+| `web/live.js` | The live data strip |
 | `web/pad.js` | The controller panel and what it says |
 | `flow/server.py` | Web server and file watcher |
 | `web/` | The page |

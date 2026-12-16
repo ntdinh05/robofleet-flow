@@ -8,11 +8,14 @@ browser is looking.
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+from flow.geo import metres, valid
 
 
 class LivePool:
@@ -108,21 +111,94 @@ def plain(x):
     return round(x, 2) if math.isfinite(x) else 0.0
 
 
+def twist(m):
+    return [plain(m.linear.x), plain(m.angular.z)]
+
+
+def reach(m):
+    """Distance in metres, or 'clear' when the sensor hears no echo."""
+    if math.isnan(m.range):
+        return None
+    return 'clear' if math.isinf(m.range) else round(m.range, 2)
+
+
+def position(m):
+    return [m.latitude, m.longitude] if valid(m) else None
+
+
 PAD_TOPICS = {
     '/joy': ('joy', lambda m: {'axes': [plain(a) for a in m.axes], 'buttons': list(m.buttons)}),
     '/e_stop': ('stopped', lambda m: m.data),
-    '/cmd_vel_joy': ('asked', lambda m: [plain(m.linear.x), plain(m.angular.z)]),
-    '/cmd_vel_safe': ('sent', lambda m: [plain(m.linear.x), plain(m.angular.z)]),
+    '/cmd_vel_joy': ('asked', twist),    # from the controller
+    '/cmd_vel': ('nav', twist),          # from navigation
+    '/cmd_vel_mux': ('chosen', twist),   # whichever of them won
+    '/cmd_vel_safe': ('sent', twist),    # after the obstacle brake
+    '/range/left_ultrasonic': ('left', reach),
+    '/range/center_ultrasonic': ('center', reach),
+    '/range/right_ultrasonic': ('right', reach),
+    '/gps/robot/fix': ('robot', position),
+    '/gps/beacon/fix': ('beacon', position),
 }
 
 
 def pad_state(latest):
-    """latest(topic) gives (age in seconds, message) or None."""
+    """What the controller, sensors and motors are doing. Old values count as no value.
+
+    latest(topic) gives (age in seconds, message) or None.
+    """
     state = {}
     for topic, (key, read) in PAD_TOPICS.items():
         found = latest(topic)
-        state[key] = read(found[1]) if found and found[0] <= PAD_FRESH else None
+        fresh = found and found[0] <= (3.0 if topic.startswith('/gps') else PAD_FRESH)
+        state[key] = read(found[1]) if fresh else None
+    state['range'] = {side: state.pop(side) for side in ('left', 'center', 'right')}
+    robot, beacon = state.pop('robot'), state.pop('beacon')
+    state['distance'] = (round(math.hypot(*metres(*robot, *beacon)), 1)
+                         if robot and beacon else None)
     return state
+
+
+class RobotLog:
+    """What only the robot's log says: the speed setting, motor faults and warnings."""
+
+    def __init__(self):
+        self.setting, self.fault, self.warnings = [None, None], None, []
+
+    def add(self, line, at=''):
+        text = line.msg.strip()
+        if line.name == 'ps4_teleop':
+            for i, pattern in enumerate((r'[Ll]inear(?:=| +speed -> )([\d.]+)',
+                                         r'[Aa]ngular(?:=| +speed -> )([\d.]+)')):
+                found = re.search(pattern, text)
+                if found:
+                    self.setting = [*self.setting]
+                    self.setting[i] = float(found[1])
+        elif line.name == 'diff_drive_controller':
+            lost = re.match(r'(\w+) ODrive lost|Not arming after a lost ODrive', text)
+            if lost:
+                self.fault = (f'{lost[1]} motor controller lost' if lost[1]
+                              else self.fault or 'A motor controller was lost')
+            elif 'fault cleared' in text or 'motors enabled' in text:
+                self.fault = None
+        # The e-stop has its own place on the page.
+        if line.level >= 30 and not re.match(r'E-?stop', text, re.IGNORECASE):
+            same = next((w for w in self.warnings
+                         if (w['node'], w['text']) == (line.name, text[:160])), None)
+            entry = {'node': line.name, 'text': text[:160], 'bad': line.level >= 40, 'time': at,
+                     'count': same['count'] + 1 if same else 1}
+            self.warnings = [entry, *(w for w in self.warnings if w is not same)][:5]
+
+    def drove(self, asked, axes):
+        """Work the setting out from a controller command, for when its log line was missed."""
+        speed, turn = asked
+        self.setting = [*self.setting]
+        if abs(speed) > 0.01:
+            self.setting[0] = abs(speed)
+        if len(axes) > 2 and abs(axes[2]) > 0.3 and abs(turn) > 0.01:
+            self.setting[1] = round(abs(turn / axes[2]) * 2) / 2  # it moves in steps of 0.5
+
+    def state(self):
+        return {'setting': self.setting, 'fault': self.fault, 'warnings': self.warnings}
 
 
 class Presses:
@@ -188,8 +264,19 @@ class Listener:
         self.subs, self.counts, self.history = {}, {}, {}
         self.last, self.values = {}, {}
         self.pad, self.pad_at, self.presses = None, 0.0, Presses()
+        self.log, self.decodes = RobotLog(), {}
+        self.watch_log()
         self.node.create_timer(PERIOD, self.tick)
         self.node.create_timer(PAD_PERIOD, self.tick_pad)
+
+    def watch_log(self):
+        """The log keeps its last few seconds for late listeners, but only if asked reliably."""
+        from rcl_interfaces.msg import Log
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        self.node.create_subscription(
+            Log, '/rosout', lambda line: self.log.add(line, time.strftime('%H:%M:%S')),
+            QoSProfile(depth=100, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
 
     def watch(self):
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -227,9 +314,20 @@ class Listener:
         count[1] += len(data)
         self.last[topic] = (time.monotonic(), message, data)
         if topic == '/joy':
-            from rclpy.serialization import deserialize_message
-            joy = deserialize_message(data, message)
+            joy = self.decoded(topic, message, data)
             self.presses.update(joy.axes, joy.buttons)
+
+    def decoded(self, topic, message, data):
+        """Decode a message, reusing the last result while its content stays the same.
+
+        Most repeat many times a second. The controller's only differ in their time stamp.
+        """
+        from rclpy.serialization import deserialize_message
+        content = data[12:] if topic == '/joy' else data
+        known = self.decodes.get(topic)
+        if known is None or known[0] != content:
+            known = self.decodes[topic] = (content, deserialize_message(data, message))
+        return known[1]
 
     def stats(self):
         from rclpy.serialization import deserialize_message
@@ -256,14 +354,16 @@ class Listener:
 
     def tick_pad(self):
         """Report the controller as soon as it changes, and often enough to prove we're alive."""
-        from rclpy.serialization import deserialize_message
         now = time.monotonic()
 
         def latest(topic):
             at, message, data = self.last.get(topic, (None, None, None))
-            return (now - at, deserialize_message(data, message)) if at else None
+            return (now - at, self.decoded(topic, message, data)) if at else None
 
-        pad = {**pad_state(latest), 'pressed': self.presses.recent}
+        pad = pad_state(latest)
+        if pad['joy'] and pad['asked']:
+            self.log.drove(pad['asked'], pad['joy']['axes'])
+        pad.update(self.log.state(), pressed=self.presses.recent)
         if pad != self.pad or now - self.pad_at > 0.5:
             self.pad, self.pad_at = pad, now
             print(json.dumps({'pad': pad}), flush=True)

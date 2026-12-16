@@ -11,10 +11,12 @@ import sqlite3
 import statistics
 import struct
 import threading
+import time
 from array import array
 from pathlib import Path
 
-from flow.live import HIDDEN_TOPICS, MAX_PREVIEW_BYTES, pad_state
+from flow.geo import metres, valid
+from flow.live import HIDDEN_TOPICS, MAX_PREVIEW_BYTES, RobotLog, pad_state
 
 WINDOW = 5.0        # seconds to average rates over, like the live view
 MAX_POINTS = 1500   # per chart line
@@ -51,7 +53,7 @@ class Run:
         self.lock = threading.RLock()
         self.db, self.last_id = None, 0
         self.topics = {}   # name -> {type, ts (ns), ids, sizes (running total)}
-        self.by_id, self.messages = {}, {}
+        self.by_id, self.messages, self.log_lines = {}, {}, []
         self.refresh()
 
     # ------------------------------------------------------------ reading
@@ -175,7 +177,13 @@ class Run:
             return t - at, message
 
         with self.lock:
-            return pad_state(latest)
+            log, count = RobotLog(), len(self.topics.get('/rosout', {'ids': ()})['ids'])
+            if len(self.log_lines) != count:
+                self.log_lines = self.decoded('/rosout')
+            for at, line in self.log_lines:
+                if at <= t:
+                    log.add(line, time.strftime('%H:%M:%S', time.localtime(self.start + at)))
+            return {**pad_state(latest), **log.state()}
 
     # ------------------------------------------------------------ events
 
@@ -293,13 +301,20 @@ class Run:
             fixes = {name: [(t, f.latitude, f.longitude)
                             for t, f in self.decoded(topic, self.thin(topic)) if valid(f)]
                      for name, topic in (('Robot', ROBOT), ('Beacon', BEACON))}
-            origin = next((f[0] for f in (fixes['Robot'], fixes['Beacon']) if f), None)
-            tracks = {name: [[round(t, 2), *metres(origin, lat, lon)] for t, lat, lon in points]
+            origin = next((f[0][1:] for f in (fixes['Robot'], fixes['Beacon']) if f), None)
+            tracks = {name: [[round(t, 2), *metres(*origin, lat, lon)] for t, lat, lon in points]
                       for name, points in fixes.items() if points}
             speed = {name: [[round(t, 2), round(forward(d), 3)]
                             for t, d in self.raw(topic, self.thin(topic))]
                      for name, topic in (('Asked for', ASKED), ('Sent to motors', SENT))
                      if topic in self.topics}
+            # The motors ignore commands while the e-stop is on.
+            stops = self.raw('/e_stop')
+            times = [t for t, _ in stops]
+            for point in speed.get('Sent to motors', []):
+                i = bisect.bisect_right(times, point[0]) - 1
+                if i >= 0 and stops[i][1][4]:
+                    point[1] = 0.0
             distance = {
                 'GPS': gaps(tracks.get('Beacon', []), tracks.get('Robot', [])),
                 "Robot's own estimate": gaps(
@@ -318,19 +333,6 @@ def event(t, text, level):
 def forward(data):
     """linear.x of a serialized Twist, without decoding the whole message."""
     return struct.unpack_from('<d' if data[1] else '>d', data, 4)[0]
-
-
-def valid(fix):
-    return (fix.status.status >= 0 and math.isfinite(fix.latitude) and math.isfinite(fix.longitude)
-            and (fix.latitude, fix.longitude) != (0.0, 0.0))
-
-
-def metres(origin, lat, lon):
-    """East and north of the origin. Flat-earth, which is fine over a test field."""
-    _, lat0, lon0 = origin
-    scale = 111195.0
-    return (round((lon - lon0) * scale * math.cos(math.radians(lat0)), 2),
-            round((lat - lat0) * scale, 2))
 
 
 def gaps(targets, robots):

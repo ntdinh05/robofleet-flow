@@ -9,19 +9,25 @@
 </head>
 <body>
 <header>
-  <h1>RoboFleet signal flow</h1>
+  <h1>RoboFleet</h1>
   <button id="estop" type="button" aria-controls="pad" title="Show or hide the controller"></button>
+  <span id="status" role="status"></span>
+  <span class="spacer"></span>
   <label>Setup <select id="scenario"></select></label>
   <label>Watch <select id="domain"></select></label>
   <label>Runs <select id="runs"></select></label>
-  <span id="status" role="status"></span>
-  <span class="spacer"></span>
-  <label class="check"><input type="checkbox" id="show-tf"> Robot model &amp; transforms</label>
-  <label class="check"><input type="checkbox" id="show-open"> <span id="open-label">Unconnected signals</span></label>
-  <button id="fit" type="button">Fit to screen</button>
   <button id="record" type="button" disabled>Record</button>
   <button id="wifi" type="button">WiFi</button>
+  <details id="view-menu">
+    <summary>View</summary>
+    <div>
+      <label class="check"><input type="checkbox" id="show-tf"> Robot model &amp; transforms</label>
+      <label class="check"><input type="checkbox" id="show-open"> <span id="open-label">Unconnected signals</span></label>
+      <button id="fit" type="button">Fit to screen</button>
+    </div>
+  </details>
 </header>
+<section id="live" aria-label="Live data"></section>
 <div id="notices"></div>
 <main>
   <svg id="canvas" aria-label="Node and signal graph"><g id="view"></g></svg>

@@ -5,6 +5,8 @@ const BUTTON = { square: 0, cross: 1, circle: 2, triangle: 3, l1: 4, r1: 5, shar
 const AXIS = { leftX: 0, leftY: 1, steer: 2, l2: 3, r2: 4, rightY: 5, dpadX: 6, dpadY: 7 };
 const TRIGGER_ON = -0.5; // triggers go from 1 (released) to -1; the robot reacts below this
 
+import { setUpLive, showLive } from './live.js';
+
 const SVG = 'http://www.w3.org/2000/svg';
 const $ = id => document.getElementById(id);
 
@@ -14,15 +16,17 @@ export function describe(pad) {
     return { state: 'unknown', title: 'E-stop: unknown', next: [],
       hint: 'No e-stop signal is arriving, so don’t assume it is safe. The motors should stay off without it.' };
   }
-  const { joy } = pad;
+  const { joy, fault } = pad;
   const held = name => joy?.buttons[BUTTON[name]] === 1;
   if (pad.stopped) {
     const title = 'E-stop: STOPPED';
+    if (fault) return { state: 'stopped', title, next: ['cross'], hint: `${fault}. Check its cable and power, then press Cross, then Options.` };
     if (!joy) return { state: 'stopped', title, next: [], hint: 'No controller signal. Connect the controller to the robot, then press Options.' };
     if (held('cross')) return { state: 'stopped', title, next: [], hint: 'Cross is pressed. Let go, then press Options to release.' };
     return { state: 'stopped', title, next: ['options'], hint: 'The motors are off. Press Options to release.' };
   }
   const out = (hint, next = []) => ({ state: 'released', title: 'E-stop: RELEASED', hint, next });
+  if (fault) return out(`Motors off: ${fault}. Check its cable and power, then press Cross, then Options.`, ['cross']);
   const [speed, turn] = pad.asked ?? [0, 0];
   const turning = Math.abs(turn) > 0.01 && `turning ${turn > 0 ? 'left' : 'right'}`;
   if (Math.abs(speed) > 0.01) {
@@ -129,9 +133,16 @@ export function setUpPad() {
   note.textContent = 'Released but it won’t drive? Press Cross, then Options. That clears a motor fault.';
   const pressed = document.createElement('p');
   pressed.id = 'pad-pressed';
-  $('pad-body').replaceChildren(drawPad(), pressed, list, note);
+  const tip = document.createElement('p');
+  tip.className = 'muted';
+  tip.textContent = 'Point at a box in the flowchart to see what it does. Click to keep it selected.';
+  const help = document.createElement('div');
+  help.id = 'pad-help';
+  help.append(list, note, tip);
+  $('pad-body').replaceChildren(drawPad(), pressed, help);
   const show = open => {
     $('pad').hidden = !open;
+    $('side').classList.toggle('no-pad', !open);
     $('estop').setAttribute('aria-expanded', open);
     try { localStorage.setItem('pad', open ? 'open' : 'closed'); } catch { /* private window */ }
   };
@@ -139,6 +150,7 @@ export function setUpPad() {
   let saved = null;
   try { saved = localStorage.getItem('pad'); } catch { /* private window */ }
   show(saved !== 'closed');
+  setUpLive();
   showPad(null);
 }
 
@@ -176,6 +188,7 @@ export function showPad(pad, { lost = false, replay = false, old = false } = {})
   if ($('pad-title').textContent !== title) $('pad-title').textContent = title;
   if ($('pad-hint').textContent !== now.hint) $('pad-hint').textContent = now.hint;
 
+  showLive(lost ? null : pad, { replay });
   const joy = lost ? null : pad?.joy;
   const axis = name => joy?.axes[AXIS[name]] ?? 0;
   const on = Object.fromEntries(Object.entries(BUTTON).map(([name, i]) => [name, joy?.buttons[i] === 1]));
