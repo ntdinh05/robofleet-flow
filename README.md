@@ -6,6 +6,12 @@ A local web page that shows the robot's ROS 2 nodes and the signals between them
 ./run.sh            # then open http://localhost:8400
 ```
 
+If you ran `field/setup.sh`, the viewer already starts at boot, so just open the page. `./run.sh` would find the port taken. After pulling new code, restart it:
+
+```bash
+sudo systemctl restart robofleet-flow     # its log: journalctl -u robofleet-flow
+```
+
 From another computer, forward the port first: `ssh -L 8400:localhost:8400 <user>@<robot>`.
 
 It needs ROS 2 Humble and nothing else: no npm, no build and no internet.
@@ -15,6 +21,7 @@ It needs ROS 2 Humble and nothing else: no npm, no build and no internet.
 - **Point** at a node or signal to see what it does, where its code is, message type, rate and latest message. **Click** to keep it selected.
 - **Moving dots** mean messages are arriving right now. Faster signals move faster.
 - **Setup** picks which launch configuration to draw. **Watch** picks the running system: the robot (domain 0), or a simulation started with `scripts/sim.sh`.
+- **View** has the options used less often: show the robot model and transforms, show unconnected signals, fit to screen.
 - **Save a file** in the workspace and the page updates in a second or two, listing what changed. Launch files, Python and C++ nodes, configs and shell scripts all count, and no rebuild is needed. If the code has an error, the last good graph stays up with the error above it.
 
 ## Live data
@@ -24,6 +31,7 @@ The strip under the header shows, about ten times a second:
 | | |
 |---|---|
 | **Speed to motors** | The command after the obstacle brake, or 0 while the e-stop is on. The chart compares it with what was asked for. |
+| **Turning** | The turn command sent to the motors, left or right. |
 | **Speed setting** | What the D-pad has set. The robot doesn't publish it, so it appears once you drive or tap the D-pad. |
 | **In control** | Controller or navigation. It warns when an idle controller is overriding navigation. |
 | **In front** | Nearest distance-sensor reading. |
@@ -34,10 +42,11 @@ Speeds are commands, not measurements: nothing on the robot publishes real wheel
 
 ## Controller and e-stop
 
-The badge at the top always says whether the e-stop is **STOPPED**, **RELEASED** or **unknown**. Click it to show or hide the controller, which lights up what is pressed on the real one, outlines what to press next, and lists what each button does.
+The badge at the top always says whether the e-stop is **STOPPED**, **RELEASED** or **unknown**. Click it to show or hide the controller, which lights up what is pressed on the real one, outlines what to press next, and lists what each button does. Under it is what was **just pressed** and what that does; even a quick tap shows.
 
 - It shows what the `e_stop` node says, not the motors themselves. If a motor controller dropped out, the robot stays still although the e-stop is released: press Cross, then Options.
 - If messages stop, or the page loses the robot, it says unknown within about 3 seconds instead of showing the last state.
+- If it says the viewer is out of date, the running server is older than the page: restart it.
 - It only displays. Nothing on the page can stop or release the robot.
 - Button numbers are in `web/pad.js`, for a PS4 pad under the `hid-generic` driver. A test compares them with the robot's code.
 
@@ -96,6 +105,7 @@ The page can do two things besides look: record, and switch WiFi. The server onl
 | `flow/network.py`, `field/` | WiFi switching and its one-time setup |
 | `web/live.js` | The live data strip |
 | `web/pad.js` | The controller panel and what it says |
+| `flow/geo.py` | GPS distances |
 | `flow/server.py` | Web server and file watcher |
 | `web/` | The page |
 
