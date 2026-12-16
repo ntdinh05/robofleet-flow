@@ -1,0 +1,55 @@
+#!/bin/bash
+# Switch the robot's WiFi between its own hotspot and the campus network.
+#   robofleet-net hotspot | campus
+#
+# Installed root-owned in /usr/local/sbin by field/setup.sh, and allowed through
+# sudo with exactly these two arguments.
+#
+# hotspot: also comes back after a reboot, so nobody is locked out in the field.
+# campus:  if it can't connect in time, the hotspot comes back.
+set -u
+
+[ $# -eq 1 ] && { [ "$1" = hotspot ] || [ "$1" = campus ]; } ||
+  { echo "usage: robofleet-net hotspot|campus" >&2; exit 2; }
+
+CONF="${ROBOFLEET_NET_CONF:-/etc/robofleet-net.conf}"
+if [ "$(id -u)" -eq 0 ]; then
+  PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  CONF=/etc/robofleet-net.conf
+fi
+WAIT="${ROBOFLEET_NET_WAIT:-90}"
+HOTSPOT=robofleet-hotspot
+CAMPUS= DEVICE=
+# shellcheck disable=SC1090
+. "$CONF" || exit 1
+
+if [ -z "${ROBOFLEET_NET_NOW:-}" ]; then
+  # Carry on separately: the SSH session that asked is about to lose its network.
+  exec systemd-run --quiet --collect --unit=robofleet-net-switch \
+    --setenv=ROBOFLEET_NET_NOW=1 "$0" "$1"
+fi
+
+hotspot() {
+  nmcli con mod id "$HOTSPOT" connection.autoconnect yes connection.autoconnect-priority 100
+  nmcli -w 30 con up id "$HOTSPOT"
+}
+
+sleep 1  # let the web page get its answer first
+if [ "$1" = hotspot ]; then
+  hotspot
+  exit
+fi
+
+nmcli con down id "$HOTSPOT"
+end=$((SECONDS + WAIT))
+while [ "$SECONDS" -lt "$end" ]; do
+  nmcli dev wifi rescan ifname "$DEVICE"
+  if nmcli -w 30 con up id "$CAMPUS"; then
+    nmcli con mod id "$HOTSPOT" connection.autoconnect no
+    exit 0
+  fi
+  sleep 1
+done
+echo "Could not join $CAMPUS in $WAIT s; going back to the hotspot" >&2
+hotspot
+exit 1

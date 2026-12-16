@@ -1,8 +1,14 @@
 """Local web server: serves the page, watches the code and streams updates."""
 import argparse
+import errno
+import getpass
+import ipaddress
 import json
 import mimetypes
 import re
+import signal
+import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,9 +16,11 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from flow import graph as graphs
-from flow import launches
+from flow import launches, network
 from flow.live import LivePool
 from flow.merge import merge, split
+from flow.record import Recorder
+from flow.replay import Run, list_runs
 from flow.source import SKIP_DIRS, Workspace
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,7 +32,7 @@ VENDORED = {'rplidar_ros', 'mpu9250driver', 'rf2o_laser_odometry'}
 
 class App:
 
-    def __init__(self, ws, catalog=None, scenarios=None):
+    def __init__(self, ws, catalog=None, scenarios=None, runs=None):
         self.ws = Path(ws).resolve()
         self._catalog, self._scenarios = catalog, scenarios
         self.version = 0
@@ -32,6 +40,10 @@ class App:
         self.analysis = threading.Lock()
         self.cache, self.good = {}, {}
         self.live = LivePool()
+        self.runs_folder = Path(runs or Path.home() / 'robofleet-runs')
+        self.recorders, self.robot_domain = {}, None
+        self.record_lock, self.run_lock = threading.Lock(), threading.Lock()
+        self.open_runs = {}
         self.fingerprint = self._fingerprint()
 
     def catalog(self):
@@ -78,6 +90,8 @@ class App:
             time.sleep(1)
             try:
                 self.check_for_changes()
+                if self.robot_domain is not None:
+                    self.keep_robot_recorder(self.robot_domain)
             except OSError:
                 pass
 
@@ -99,6 +113,53 @@ class App:
                 result = {**self.good[scenario_id], 'error': result['error']}
             self.cache[scenario_id] = (version, result)
             return result
+
+    # ------------------------------------------------------------ recording
+
+    def keep_robot_recorder(self, domain):
+        """Watch the robot for follow mode, restarting the watcher if it ever dies."""
+        with self.record_lock:
+            self.robot_domain = domain
+            current = self.recorders.get(domain)
+            if current is None or not current.alive():
+                self.recorders[domain] = Recorder(
+                    self.runs_folder, domain, auto=True, ws=self.ws)
+
+    def record(self, action, domain):
+        with self.record_lock:
+            recorder = self.recorders.get(domain)
+            if action == 'start':
+                if recorder is None or not recorder.alive():
+                    recorder = self.recorders[domain] = Recorder(
+                        self.runs_folder, domain, auto=domain == self.robot_domain, ws=self.ws)
+                recorder.start()
+            elif recorder is not None:
+                recorder.stop()
+                if domain != self.robot_domain:
+                    del self.recorders[domain]
+                    recorder.close()
+
+    def recorder_status(self, domain):
+        recorder = self.recorders.get(domain)
+        return recorder.status() if recorder else {'ready': True, 'recording': False}
+
+    def close(self):
+        """Finish any recordings before the server goes away."""
+        with self.record_lock:
+            self.robot_domain = None
+            for recorder in self.recorders.values():
+                recorder.close()
+            self.recorders = {}
+
+    def run(self, run_id):
+        with self.run_lock:
+            if run_id not in {r['id'] for r in list_runs(self.runs_folder)}:
+                raise KeyError(run_id)
+            if run_id not in self.open_runs:
+                while len(self.open_runs) >= 2:  # each holds an index of every message
+                    self.open_runs.pop(next(iter(self.open_runs)))
+                self.open_runs[run_id] = Run(self.runs_folder / run_id)
+            return self.open_runs[run_id]
 
     @staticmethod
     def domains():
@@ -134,14 +195,79 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == '/api/meta':
                 self.reply(json.dumps({
                     'workspace': str(self.app.ws), 'scenarios': self.app.scenarios(),
-                    'domains': self.app.domains(), 'roles': self.app.catalog()['roles']}),
+                    'domains': self.app.domains(), 'roles': self.app.catalog()['roles'],
+                    'user': getpass.getuser(), 'host': socket.gethostname(),
+                    'port': self.server.server_port}),
                     'application/json')
             elif url.path == '/api/events':
                 self.events(query)
+            elif url.path == '/api/network':
+                self.json(network.status())
+            elif url.path == '/api/runs':
+                self.json(list_runs(self.app.runs_folder))
+            elif url.path in ('/api/run', '/api/at'):
+                self.replay(url.path, query)
             else:
                 self.file(url.path)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the browser went away
+
+    def do_POST(self):
+        # The header forces a browser to ask before another site's page can post here, and the
+        # Host check stops a site that points its own name at this computer.
+        if self.headers.get('X-Flow') != '1' or not self.local_host():
+            self.json({'error': 'refused'}, 403)
+            return
+        try:
+            size = min(int(self.headers.get('Content-Length', 0)), 10000)
+            body = json.loads(self.rfile.read(size))
+            if self.path == '/api/network':
+                self.json({'error': network.switch(body['target'])})
+            elif self.path == '/api/record':
+                action, domain = body['action'], body['domain']
+                if action not in ('start', 'stop') or domain not in range(233):
+                    raise ValueError
+                self.app.record(action, domain)
+                self.json({'error': None})
+            else:
+                self.json({'error': 'not found'}, 404)
+        except (ValueError, KeyError, TypeError):
+            self.json({'error': 'bad request'}, 400)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def local_host(self):
+        name = urlparse('//' + self.headers.get('Host', '')).hostname or ''
+        if name == 'localhost':
+            return True
+        try:
+            ipaddress.ip_address(name)
+            return True
+        except ValueError:
+            return False
+
+    def replay(self, path, query):
+        try:
+            run = self.app.run(query.get('id', ''))
+            if path == '/api/run':
+                run.refresh()
+                self.json({'meta': run.meta, 'duration': run.duration(), 'events': run.events(),
+                           'series': run.series()})
+                return
+            planned = self.app.graph(query.get('scenario', ''))
+            snapshot = run.snapshot(float(query.get('t', 0)))
+        except KeyError:
+            self.json({'error': 'not found'}, 404)
+            return
+        except ValueError:
+            self.json({'error': 'bad request'}, 400)
+            return
+        structure, stats = split(merge(planned, snapshot, self.app.catalog()))
+        self.json({'graph': structure, 'stats': stats,
+                   'pad': run.pad(float(query.get('t', 0)))})
+
+    def json(self, data, code=200):
+        self.reply(json.dumps(data), 'application/json', code)
 
     def reply(self, body, kind, code=200):
         data = body if isinstance(body, bytes) else body.encode()
@@ -202,9 +328,22 @@ class Handler(BaseHTTPRequestHandler):
             if structure != sent or change:
                 self.send('graph', {'graph': structure, 'change': change})
                 sent = structure
-            self.send('live', {'connected': live is not None, 'stats': stats})
+            self.send('live', {
+                'connected': live is not None, 'stats': stats,
+                'recorder': self.app.recorder_status(domain) if domain is not None else None})
+            self.wait(domain, version)
+
+    def wait(self, domain, version):
+        """Until the next second or code change, passing on controller presses as they happen."""
+        end, sent = time.monotonic() + 1.0, False
+        while self.app.version == version and time.monotonic() < end:
+            if domain is not None:
+                pad = self.app.live.pad(domain)
+                if pad != sent:
+                    self.send('pad', pad)
+                    sent = pad
             with self.app.changed:
-                self.app.changed.wait_for(lambda: self.app.version != version, timeout=1.0)
+                self.app.changed.wait_for(lambda: self.app.version != version, timeout=0.08)
 
 
 def make_server(app, host, port):
@@ -221,17 +360,38 @@ def main():
     parser.add_argument('--port', type=int, default=8400)
     parser.add_argument('--host', default='127.0.0.1',
                         help='address to listen on; the default is this computer only')
+    parser.add_argument('--runs', default=str(Path.home() / 'robofleet-runs'),
+                        help='folder for recordings')
+    parser.add_argument('--robot-domain', type=int, default=0,
+                        help='ROS domain to record by itself when follow mode starts')
+    parser.add_argument('--no-auto-record', action='store_true',
+                        help='only record when the button is pressed')
     args = parser.parse_args()
     if not (Path(args.ws) / 'src').is_dir():
         parser.error(f'{args.ws} has no src/ folder')
-    app = App(args.ws)
-    server = make_server(app, args.host, args.port)
+    app = App(args.ws, runs=args.runs)
+    try:
+        server = make_server(app, args.host, args.port)
+    except OSError as e:
+        if e.errno != errno.EADDRINUSE:
+            raise
+        sys.exit(f'Port {args.port} is taken, so the viewer is probably running already. '
+                 f'Try http://localhost:{args.port}, or pick another with --port.')
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    if not args.no_auto_record:
+        app.keep_robot_recorder(args.robot_domain)
     threading.Thread(target=app.watch, daemon=True).start()
     print(f'Watching {app.ws}\nOpen http://localhost:{args.port}   (Ctrl+C stops)', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        app.close()
 
 
 if __name__ == '__main__':

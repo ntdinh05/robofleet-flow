@@ -1,4 +1,7 @@
 import { layout } from './layout.js';
+import { closeRun, listRuns, openRun, reload, runTitle, setUpReplay } from './replay.js';
+import { setUpPad, showPad } from './pad.js';
+import { clock, size } from './series.js';
 
 const $ = id => document.getElementById(id);
 const SVG = 'http://www.w3.org/2000/svg';
@@ -7,6 +10,7 @@ const state = {
   meta: null, graph: null, stats: {}, connected: false, analysing: true, lost: false,
   change: null, fresh: new Set(), pinned: null, hovered: null,
   view: { x: 0, y: 0, k: 1 }, source: null, shown: null, moved: false, warningsSeen: '',
+  recorder: null, replaying: false, problem: null,
 };
 
 // ---------------------------------------------------------------- small helpers
@@ -175,13 +179,24 @@ function updateLive() {
   const extra = all.filter(n => n.state === 'extra').length;
   const planned = all.length - extra;
   const status = $('status');
+  if (state.replaying) {
+    status.classList.remove('on');
+    status.textContent = `Replay: ${up} of ${planned} nodes were running` + (extra ? `, ${extra} more not in this setup` : '');
+    return;
+  }
   status.classList.toggle('on', state.connected && up > 0);
-  status.textContent = state.lost ? 'Viewer server stopped. Reconnecting…'
+  status.textContent = state.lost ? 'Lost the connection to the robot. Reconnecting…'
     : state.analysing ? 'Reading the code…'
     : $('domain').value === 'off' ? 'Showing the code only'
     : !state.connected ? 'Connecting to ROS…'
     : up + extra === 0 ? 'Nothing is running here'
     : `Live: ${up} of ${planned} nodes running` + (extra ? `, ${extra} more not in this setup` : '');
+}
+
+function refreshNumbers() {
+  updateLive();
+  // Leave the panel alone while text in it is being selected.
+  if (String(window.getSelection()) === '') showDetails(state.hovered ?? state.pinned);
 }
 
 // ---------------------------------------------------------------- details panel
@@ -334,8 +349,10 @@ function notice(kind, text, onclose) {
 }
 
 function showNotices() {
-  const { error, warnings } = state.graph;
+  const { error, warnings } = state.graph ?? { warnings: [] };
   const items = [];
+  if (state.problem) items.push(notice('bad', `✕ ${state.problem}`, () => { state.problem = null; showNotices(); }));
+  if (state.recorder?.error) items.push(notice('warn', `⚠ ${state.recorder.error}`));
   if (error) items.push(notice('bad', `✕ The code has an error, so this may be out of date:\n${error}`));
   const text = warnings.join('\n');
   if (text && text !== state.warningsSeen) {
@@ -412,21 +429,156 @@ function setUpMovement() {
   $('fit').onclick = fit;
 }
 
+// ---------------------------------------------------------------- recording
+
+async function post(path, body) {
+  const r = await fetch(path, { method: 'POST', body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', 'X-Flow': '1' } });
+  if (!r.ok) throw new Error(`the viewer answered ${r.status}`);
+  return (await r.json()).error;
+}
+
+function report(text) {
+  state.problem = text;
+  showNotices();
+}
+
+function showRecorder() {
+  const r = state.recorder, button = $('record'), was = button.dataset.on === '1';
+  const on = Boolean(r?.recording);
+  button.disabled = !r?.ready || state.replaying;
+  button.dataset.on = on ? '1' : '';
+  button.classList.toggle('recording', on);
+  button.textContent = on ? `Stop recording ${clock(Date.now() / 1000 - r.since)}, ${size(r.bytes)}` : 'Record';
+  button.title = r?.free ? `${size(r.free)} of disk space left` : '';
+  if (was !== on) fillRuns();
+  const error = r?.error ?? null;
+  if (error !== state.recorderError) { state.recorderError = error; showNotices(); }
+}
+
+async function toggleRecording() {
+  const action = state.recorder?.recording ? 'stop' : 'start';
+  $('record').disabled = true;
+  try { await post('/api/record', { action, domain: Number($('domain').value) }); }
+  catch (e) { report(`Could not ${action} recording: ${e.message}`); }
+}
+
+// ---------------------------------------------------------------- replay
+
+async function fillRuns() {
+  const runs = await listRuns().catch(() => []), select = $('runs'), chosen = select.value;
+  const option = (value, text) => el('option', { value, textContent: text });
+  select.replaceChildren(option('', runs.length ? 'Live, no replay' : 'No recordings yet'),
+    ...runs.map(r => option(r.id, runTitle(r))));
+  select.value = runs.some(r => r.id === chosen) ? chosen : '';
+}
+
+async function startReplay(id) {
+  state.source?.close();
+  Object.assign(state, { replaying: true, graph: null, stats: {}, connected: false, change: null, problem: null });
+  state.fresh.clear();
+  showPad(null, { replay: true });
+  $('domain').disabled = true;
+  $('status').classList.remove('on');
+  $('status').textContent = 'Opening the run…';
+  showRecorder();
+  saveHash();
+  try { await openRun(id); } catch (e) { report(`Could not open this run: ${e.message}`); }
+}
+
+function stopReplay() {
+  state.replaying = false;
+  state.problem = null;
+  closeRun();
+  $('domain').disabled = false;
+  connect();
+}
+
+// Redraw only when which nodes were running changed; otherwise just the numbers.
+function showMoment({ graph, stats, pad }) {
+  showPad(pad, { replay: true });
+  const key = JSON.stringify(graph), first = !state.graph;
+  Object.assign(state, { stats, connected: true, analysing: false, lost: false });
+  if (first || key !== state.momentKey) {
+    state.graph = graph;
+    state.momentKey = key;
+    if (first) state.moved = false;
+    showNotices();
+    draw(first);
+  } else refreshNumbers();
+}
+
+// ---------------------------------------------------------------- WiFi
+
+async function openWifi() {
+  const dialog = $('wifi-dialog');
+  const close = el('button', { type: 'button', textContent: 'Close', onclick: () => dialog.close() });
+  let now;
+  try { now = await (await fetch('/api/network')).json(); }
+  catch { now = { mode: 'none', name: null, ready: false }; }
+  showWifi(now);
+  const { user, host, port } = state.meta;
+  const forward = `ssh -L ${port}:localhost:${port} ${user}@`;
+  const message = el('p', { className: 'muted' });
+  const choice = (target, title, text, command, current) => {
+    const button = el('button', { type: 'button', textContent: current ? 'In use' : 'Switch to this',
+      disabled: current || !now.ready });
+    button.onclick = async () => {
+      dialog.querySelectorAll('button').forEach(b => { b.disabled = b !== close; });
+      let error;
+      try { error = await post('/api/network', { target }); } catch (e) { error = e.message; }
+      message.textContent = error ? `Not switched: ${error}`
+        : 'Switching now. This page will lose its connection. Join the other network, then run the command above.';
+    };
+    return el('section', {}, el('h3', { textContent: title }), el('p', { textContent: text }),
+      el('pre', { textContent: command }), button);
+  };
+  dialog.replaceChildren(el('h2', { textContent: 'Robot WiFi' }),
+    el('p', { textContent: now.name ? `The robot is on ${now.name === 'robofleet-hotspot' ? 'its own hotspot' : now.name}.` : 'The robot is not on any WiFi.' }),
+    now.ready ? el('p', { className: 'warntext', textContent: '⚠ Stop the robot before switching: you lose this page and SSH for a minute. Recording carries on.' })
+      : el('p', { className: 'warntext', textContent: '⚠ Switching is not set up yet. Run this on the robot once: sudo ~/robofleet-flow/field/setup.sh' }),
+    choice('hotspot', 'Field: the robot’s own hotspot', 'No internet. Join the robot’s WiFi from your laptop, then:',
+      `${forward}10.42.0.1`, now.mode === 'hotspot'),
+    choice('campus', 'Campus: eduroam', 'Has internet, so Claude works. If it can’t connect, the hotspot comes back by itself within about 2 minutes. Then:',
+      `${forward}${host}`, now.mode === 'wifi' && /^eduroam/i.test(now.name)),
+    message, close);
+  if (!dialog.open) dialog.showModal();
+}
+
+function showWifi(now) {
+  $('wifi').textContent = now.mode === 'hotspot' ? 'WiFi: hotspot' : now.name ? `WiFi: ${now.name.replace(/ \[.*\]$/, '')}` : 'WiFi: none';
+}
+
 // ---------------------------------------------------------------- server connection
 
 function saveHash() {
   const p = new URLSearchParams({ setup: $('scenario').value, watch: $('domain').value });
   if (state.pinned) p.set('select', state.pinned);
+  if (state.replaying) p.set('run', $('runs').value);
   history.replaceState(null, '', '#' + p);
 }
 
+// When WiFi drops, the connection hangs without an error. Say so instead of showing old news.
+let heard = 0;
+setInterval(() => {
+  if (heard && !state.replaying && $('domain').value !== 'off' && Date.now() - heard > 3000) {
+    heard = 0;
+    Object.assign(state, { lost: true, connected: false });
+    showPad(null, { lost: true });
+    if (state.graph) updateLive();
+  }
+}, 500);
+
 function connect() {
+  heard = 0;
   state.source?.close();
-  Object.assign(state, { stats: {}, connected: false, analysing: true, graph: null, change: null });
+  Object.assign(state, { stats: {}, connected: false, analysing: true, graph: null, change: null, recorder: null });
+  showRecorder();
   state.fresh.clear();
   saveHash();
   $('status').textContent = 'Reading the code…';
   const query = new URLSearchParams({ scenario: $('scenario').value, domain: $('domain').value });
+  showPad(null);
   const source = state.source = new EventSource('/api/events?' + query);
   source.addEventListener('graph', e => {
     const { graph, change } = JSON.parse(e.data);
@@ -443,19 +595,23 @@ function connect() {
     draw(first);
   });
   source.addEventListener('live', e => {
-    const { connected, stats } = JSON.parse(e.data);
-    Object.assign(state, { connected, stats, analysing: false, lost: false });
+    const { connected, stats, recorder } = JSON.parse(e.data);
+    Object.assign(state, { connected, stats, recorder, analysing: false, lost: false });
+    showRecorder();
     if (!state.graph) return;
-    updateLive();
-    // Refresh numbers in the panel, unless text in it is being selected.
-    if (String(window.getSelection()) === '') showDetails(state.hovered ?? state.pinned);
+    refreshNumbers();
+  });
+  source.addEventListener('pad', e => {
+    heard = Date.now();
+    showPad(JSON.parse(e.data));
   });
   source.addEventListener('status', () => { state.analysing = true; if (state.graph) updateLive(); });
   source.onerror = () => {
+    showPad(null, { lost: true });
     state.lost = true;
     state.connected = false;
     $('status').classList.remove('on');
-    $('status').textContent = 'Viewer server stopped. Reconnecting…';
+    $('status').textContent = 'Lost the connection to the robot. Reconnecting…';
   };
 }
 
@@ -479,7 +635,21 @@ async function start() {
   choose($('domain'), hash.get('watch') ?? '0');
   state.pinned = hash.get('select');
   let domain = $('domain').value;
-  $('scenario').onchange = () => { state.pinned = null; connect(); };
+  $('scenario').onchange = () => {
+    state.pinned = null;
+    if (!state.replaying) { connect(); return; }
+    state.graph = null;
+    saveHash();
+    reload();
+  };
+  setUpReplay({ scenario: () => $('scenario').value, moment: showMoment,
+    resized: () => { if (state.graph && !state.moved) draw(true); },
+    failed: e => report(`Could not show this moment: ${e.message}`) });
+  $('runs').onchange = () => ($('runs').value ? startReplay($('runs').value) : stopReplay());
+  $('runs').onfocus = fillRuns;
+  $('record').onclick = toggleRecording;
+  $('wifi').onclick = openWifi;
+  fetch('/api/network').then(r => r.json()).then(showWifi).catch(() => {});
   $('domain').onchange = () => {
     if ($('domain').value === 'ask') {
       const answer = prompt('ROS domain number (0 to 232):');
@@ -494,8 +664,11 @@ async function start() {
   $('legend').append(...Object.entries(roles).map(([id, title]) =>
     el('span', {}, el('span', { className: 'swatch', style: `background:var(--${id})` }), title)),
     el('span', { className: 'spacer' }), el('span', { textContent: `Reading ${state.meta.workspace}` }));
+  setUpPad();
   setUpMovement();
-  connect();
+  await fillRuns();
+  if (hash.get('run')) $('runs').value = hash.get('run');
+  if ($('runs').value) startReplay($('runs').value); else connect();
 }
 
 start().catch(e => { $('status').textContent = `Could not start: ${e.message}`; });

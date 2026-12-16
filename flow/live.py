@@ -6,6 +6,7 @@ publisher down or send a command. It runs at low priority and only while a
 browser is looking.
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -48,6 +49,13 @@ class LivePool:
             return None
         return entry['snapshot']
 
+    def pad(self, domain):
+        """Controller and e-stop right now, or None rather than anything out of date."""
+        entry = self.entries.get(domain)
+        if not entry or entry['pad'] is None or time.monotonic() - entry['pad_at'] > 2:
+            return None
+        return entry['pad']
+
     def process(self, domain):
         return self.entries[domain]['process']
 
@@ -58,14 +66,17 @@ class LivePool:
             [sys.executable, '-B', '-m', 'flow.live'], env=env, text=True,
             cwd=Path(__file__).resolve().parent.parent,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        entry = {'process': process, 'snapshot': None, 'at': 0.0, 'users': 0}
+        entry = {'process': process, 'snapshot': None, 'at': 0.0, 'users': 0,
+                 'pad': None, 'pad_at': 0.0}
         threading.Thread(target=self._read, args=(entry,), daemon=True).start()
         return entry
 
     @staticmethod
     def _read(entry):
         for line in entry['process'].stdout:
-            if line.startswith('{'):
+            if line.startswith('{"pad"'):
+                entry['pad'], entry['pad_at'] = json.loads(line)['pad'], time.monotonic()
+            elif line.startswith('{'):
                 entry['snapshot'], entry['at'] = json.loads(line), time.monotonic()
         entry['process'].wait()
 
@@ -85,7 +96,69 @@ MAX_PREVIEW_BYTES = 20000  # larger messages (maps) are counted but not decoded
 HIDDEN_TOPICS = ('/rosout', '/parameter_events')
 UNWATCHED_TYPES = ('sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage',
                    'sensor_msgs/msg/PointCloud2')
+HIDDEN_NODES = ('_', 'transform_listener_impl', 'rosbag2_recorder')
 STANDARD_SERVICES = ('rcl_interfaces/', 'lifecycle_msgs/', 'type_description_interfaces/')
+
+
+PAD_PERIOD = 0.1
+PAD_FRESH = 1.0  # seconds after which a controller or e-stop message no longer counts
+
+
+def plain(x):
+    return round(x, 2) if math.isfinite(x) else 0.0
+
+
+PAD_TOPICS = {
+    '/joy': ('joy', lambda m: {'axes': [plain(a) for a in m.axes], 'buttons': list(m.buttons)}),
+    '/e_stop': ('stopped', lambda m: m.data),
+    '/cmd_vel_joy': ('asked', lambda m: [plain(m.linear.x), plain(m.angular.z)]),
+    '/cmd_vel_safe': ('sent', lambda m: [plain(m.linear.x), plain(m.angular.z)]),
+}
+
+
+def pad_state(latest):
+    """latest(topic) gives (age in seconds, message) or None."""
+    state = {}
+    for topic, (key, read) in PAD_TOPICS.items():
+        found = latest(topic)
+        state[key] = read(found[1]) if found and found[0] <= PAD_FRESH else None
+    return state
+
+
+def endpoints(node, name, namespace):
+    """Everything one running node sends, receives, offers and calls."""
+    from rclpy.action import (get_action_client_names_and_types_by_node,
+                              get_action_server_names_and_types_by_node)
+    found = []
+
+    def add(kind, pairs):
+        for topic, types in pairs:
+            if '/_action/' in topic or topic in HIDDEN_TOPICS:
+                continue
+            if types[0].startswith(STANDARD_SERVICES):
+                continue
+            found.append({'kind': kind, 'topic': topic, 'type': types[0]})
+
+    add('pub', node.get_publisher_names_and_types_by_node(name, namespace))
+    add('sub', node.get_subscriber_names_and_types_by_node(name, namespace))
+    add('srv', node.get_service_names_and_types_by_node(name, namespace))
+    add('cli', node.get_client_names_and_types_by_node(name, namespace))
+    add('act_srv', get_action_server_names_and_types_by_node(node, name, namespace))
+    add('act_cli', get_action_client_names_and_types_by_node(node, name, namespace))
+    return found
+
+
+def running_nodes(node):
+    """{full name: endpoints} for every node except viewers, recorders and TF helpers."""
+    nodes = {}
+    for name, namespace in node.get_node_names_and_namespaces():
+        if name.startswith(HIDDEN_NODES):
+            continue
+        try:
+            nodes[namespace.rstrip('/') + '/' + name] = endpoints(node, name, namespace)
+        except Exception:  # the node left between the two calls
+            continue
+    return nodes
 
 
 class Listener:
@@ -96,28 +169,9 @@ class Listener:
             '_flow_viewer', enable_rosout=False, start_parameter_services=False)
         self.subs, self.counts, self.history = {}, {}, {}
         self.last, self.values = {}, {}
+        self.pad, self.pad_at = None, 0.0
         self.node.create_timer(PERIOD, self.tick)
-
-    def endpoints(self, name, namespace):
-        from rclpy.action import (get_action_client_names_and_types_by_node,
-                                  get_action_server_names_and_types_by_node)
-        n, found = self.node, []
-
-        def add(kind, pairs):
-            for topic, types in pairs:
-                if '/_action/' in topic or topic in HIDDEN_TOPICS:
-                    continue
-                if types[0].startswith(STANDARD_SERVICES):
-                    continue
-                found.append({'kind': kind, 'topic': topic, 'type': types[0]})
-
-        add('pub', n.get_publisher_names_and_types_by_node(name, namespace))
-        add('sub', n.get_subscriber_names_and_types_by_node(name, namespace))
-        add('srv', n.get_service_names_and_types_by_node(name, namespace))
-        add('cli', n.get_client_names_and_types_by_node(name, namespace))
-        add('act_srv', get_action_server_names_and_types_by_node(n, name, namespace))
-        add('act_cli', get_action_client_names_and_types_by_node(n, name, namespace))
-        return found
+        self.node.create_timer(PAD_PERIOD, self.tick_pad)
 
     def watch(self):
         from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -178,16 +232,22 @@ class Listener:
                 'value': self.values[topic][1] if at else None}
         return result
 
+    def tick_pad(self):
+        """Report the controller as soon as it changes, and often enough to prove we're alive."""
+        from rclpy.serialization import deserialize_message
+        now = time.monotonic()
+
+        def latest(topic):
+            at, message, data = self.last.get(topic, (None, None, None))
+            return (now - at, deserialize_message(data, message)) if at else None
+
+        pad = pad_state(latest)
+        if pad != self.pad or now - self.pad_at > 0.5:
+            self.pad, self.pad_at = pad, now
+            print(json.dumps({'pad': pad}), flush=True)
+
     def tick(self):
-        nodes = {}
-        for name, namespace in self.node.get_node_names_and_namespaces():
-            if name.startswith(('_', 'transform_listener_impl')):
-                continue
-            full = namespace.rstrip('/') + '/' + name
-            try:
-                nodes[full] = self.endpoints(name, namespace)
-            except Exception:  # the node left between the two calls
-                continue
+        nodes = running_nodes(self.node)
         self.watch()
         own = self.node.get_publisher_names_and_types_by_node(
             self.node.get_name(), self.node.get_namespace())

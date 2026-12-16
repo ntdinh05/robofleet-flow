@@ -10,20 +10,48 @@
 <body>
 <header>
   <h1>RoboFleet signal flow</h1>
+  <button id="estop" type="button" aria-controls="pad" title="Show or hide the controller"></button>
   <label>Setup <select id="scenario"></select></label>
   <label>Watch <select id="domain"></select></label>
+  <label>Runs <select id="runs"></select></label>
   <span id="status" role="status"></span>
   <span class="spacer"></span>
   <label class="check"><input type="checkbox" id="show-tf"> Robot model &amp; transforms</label>
   <label class="check"><input type="checkbox" id="show-open"> <span id="open-label">Unconnected signals</span></label>
   <button id="fit" type="button">Fit to screen</button>
+  <button id="record" type="button" disabled>Record</button>
+  <button id="wifi" type="button">WiFi</button>
 </header>
 <div id="notices"></div>
 <main>
   <svg id="canvas" aria-label="Node and signal graph"><g id="view"></g></svg>
-  <aside id="details" aria-live="off"></aside>
+  <div id="side">
+    <section id="pad" aria-label="Controller">
+      <div id="pad-state" role="status"><strong id="pad-title"></strong><span id="pad-hint"></span></div>
+      <div id="pad-body"></div>
+    </section>
+    <aside id="details" aria-live="off"></aside>
+  </div>
 </main>
+<section id="replay" aria-label="Replay" hidden>
+  <div id="timeline">
+    <button id="play" type="button">Play</button>
+    <label>Speed <select id="speed"><option value="1">1×</option><option value="4">4×</option><option value="15">15×</option></select></label>
+    <div id="track"><input type="range" id="time" min="0" max="1" step="0.1" value="0" aria-label="Time"><div id="ticks"></div></div>
+    <span id="clock"></span>
+    <button id="fold" type="button">Hide events and charts</button>
+  </div>
+  <div id="findings">
+    <div id="event-box">
+      <label class="check"><input type="checkbox" id="events-filter"> Only problems</label>
+      <ol id="events"></ol>
+      <small id="run-info" class="muted"></small>
+    </div>
+    <div id="charts"></div>
+  </div>
+</section>
 <footer id="legend"></footer>
+<dialog id="wifi-dialog"></dialog>
 <script type="module" src="app.js"></script>
 </body>
 </html>
