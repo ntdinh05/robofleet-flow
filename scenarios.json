@@ -1,0 +1,9 @@
+[
+  {"id": "drive", "title": "Joystick drive (starts at boot)", "script": "src/bring_up/bring_up/bring_up.sh"},
+  {"id": "follow", "title": "Follow the beacon", "package": "bring_up", "launch": "bringup.launch.py", "args": {"slam": "false", "follow": "true"}},
+  {"id": "follow-station", "title": "Follow the beacon + home station", "package": "bring_up", "launch": "bringup.launch.py", "args": {"slam": "false", "follow": "true", "station": "true"}},
+  {"id": "mapping", "title": "Mapping and navigation", "package": "bring_up", "launch": "bringup.launch.py"},
+  {"id": "sim-follow", "title": "Simulation: follow the beacon", "package": "bring_up", "launch": "bringup.launch.py", "args": {"hardware": "false", "sim": "true", "slam": "false", "follow": "true"}},
+  {"id": "sim-gazebo", "title": "Simulation: Gazebo", "package": "bring_up", "launch": "sim.launch.py"},
+  {"id": "gps", "title": "GPS localization only", "package": "bring_up", "launch": "gps_localization.launch.py"}
+]

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoboFleet signal flow</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>RoboFleet signal flow</h1>
+  <label>Setup <select id="scenario"></select></label>
+  <label>Watch <select id="domain"></select></label>
+  <span id="status" role="status"></span>
+  <span class="spacer"></span>
+  <label class="check"><input type="checkbox" id="show-tf"> Robot model &amp; transforms</label>
+  <label class="check"><input type="checkbox" id="show-open"> <span id="open-label">Unconnected signals</span></label>
+  <button id="fit" type="button">Fit to screen</button>
+</header>
+<div id="notices"></div>
+<main>
+  <svg id="canvas" aria-label="Node and signal graph"><g id="view"></g></svg>
+  <aside id="details" aria-live="off"></aside>
+</main>
+<footer id="legend"></footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

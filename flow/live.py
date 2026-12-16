@@ -1,0 +1,213 @@
+"""Watch a running ROS graph without taking part in it.
+
+The listener runs as a child process per ROS domain and prints one JSON
+snapshot a second. It only subscribes, always best-effort, so it can't slow a
+publisher down or send a command. It runs at low priority and only while a
+browser is looking.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+
+class LivePool:
+    """Starts one listener per domain on first use and stops it when nobody needs it."""
+
+    def __init__(self, linger=10):
+        self.linger = linger
+        self.lock = threading.Lock()
+        self.entries = {}
+
+    def acquire(self, domain):
+        with self.lock:
+            entry = self.entries.get(domain)
+            if entry is None or entry['process'].poll() is not None:
+                users = entry['users'] if entry else 0
+                entry = self.entries[domain] = self._start(domain)
+                entry['users'] = users
+            entry['users'] += 1
+
+    def release(self, domain):
+        with self.lock:
+            self.entries[domain]['users'] -= 1
+        if self.linger:
+            timer = threading.Timer(self.linger, self._stop_if_unused, [domain])
+            timer.daemon = True
+            timer.start()
+        else:
+            self._stop_if_unused(domain)
+
+    def snapshot(self, domain):
+        """Latest snapshot, or None while starting or if the listener went quiet."""
+        entry = self.entries.get(domain)
+        if not entry or entry['snapshot'] is None or time.monotonic() - entry['at'] > 10:
+            return None
+        return entry['snapshot']
+
+    def process(self, domain):
+        return self.entries[domain]['process']
+
+    def _start(self, domain):
+        # Same discovery setting as the robot's service and scripts/sim.sh.
+        env = {'ROS_LOCALHOST_ONLY': '1', **os.environ, 'ROS_DOMAIN_ID': str(domain)}
+        process = subprocess.Popen(
+            [sys.executable, '-B', '-m', 'flow.live'], env=env, text=True,
+            cwd=Path(__file__).resolve().parent.parent,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        entry = {'process': process, 'snapshot': None, 'at': 0.0, 'users': 0}
+        threading.Thread(target=self._read, args=(entry,), daemon=True).start()
+        return entry
+
+    @staticmethod
+    def _read(entry):
+        for line in entry['process'].stdout:
+            if line.startswith('{'):
+                entry['snapshot'], entry['at'] = json.loads(line), time.monotonic()
+        entry['process'].wait()
+
+    def _stop_if_unused(self, domain):
+        with self.lock:
+            entry = self.entries.get(domain)
+            if entry and entry['users'] <= 0:
+                del self.entries[domain]
+                entry['process'].stdin.close()  # the listener exits when its stdin closes
+
+
+# ---------------------------------------------------------------- in the child process
+
+PERIOD = 1.0
+WINDOW = 5                 # snapshots to average rates over
+MAX_PREVIEW_BYTES = 20000  # larger messages (maps) are counted but not decoded
+HIDDEN_TOPICS = ('/rosout', '/parameter_events')
+UNWATCHED_TYPES = ('sensor_msgs/msg/Image', 'sensor_msgs/msg/CompressedImage',
+                   'sensor_msgs/msg/PointCloud2')
+STANDARD_SERVICES = ('rcl_interfaces/', 'lifecycle_msgs/', 'type_description_interfaces/')
+
+
+class Listener:
+
+    def __init__(self):
+        import rclpy
+        self.node = rclpy.create_node(
+            '_flow_viewer', enable_rosout=False, start_parameter_services=False)
+        self.subs, self.counts, self.history = {}, {}, {}
+        self.last, self.values = {}, {}
+        self.node.create_timer(PERIOD, self.tick)
+
+    def endpoints(self, name, namespace):
+        from rclpy.action import (get_action_client_names_and_types_by_node,
+                                  get_action_server_names_and_types_by_node)
+        n, found = self.node, []
+
+        def add(kind, pairs):
+            for topic, types in pairs:
+                if '/_action/' in topic or topic in HIDDEN_TOPICS:
+                    continue
+                if types[0].startswith(STANDARD_SERVICES):
+                    continue
+                found.append({'kind': kind, 'topic': topic, 'type': types[0]})
+
+        add('pub', n.get_publisher_names_and_types_by_node(name, namespace))
+        add('sub', n.get_subscriber_names_and_types_by_node(name, namespace))
+        add('srv', n.get_service_names_and_types_by_node(name, namespace))
+        add('cli', n.get_client_names_and_types_by_node(name, namespace))
+        add('act_srv', get_action_server_names_and_types_by_node(n, name, namespace))
+        add('act_cli', get_action_client_names_and_types_by_node(n, name, namespace))
+        return found
+
+    def watch(self):
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from rosidl_runtime_py.utilities import get_message
+        qos = QoSProfile(depth=10, reliability=ReliabilityPolicy.BEST_EFFORT,
+                         durability=DurabilityPolicy.VOLATILE)
+        present = {}
+        for topic, types in self.node.get_topic_names_and_types(no_demangle=False):
+            if topic in HIDDEN_TOPICS or types[0] in UNWATCHED_TYPES:
+                continue
+            if '/_action/' in topic and not topic.endswith('/feedback'):
+                continue
+            present[topic] = types[0]
+        for topic, type_ in present.items():
+            if topic in self.subs or not self.node.count_publishers(topic):
+                continue
+            self.subs[topic] = None
+            try:
+                message = get_message(type_)
+            except (AttributeError, ModuleNotFoundError, ValueError):
+                continue  # message package isn't installed here
+            self.counts[topic] = [0, 0]
+            self.subs[topic] = self.node.create_subscription(
+                message, topic, lambda data, t=topic, m=message: self.received(t, m, data),
+                qos, raw=True)
+        for topic in [t for t in self.subs if t not in present]:
+            if self.subs[topic] is not None:
+                self.node.destroy_subscription(self.subs[topic])
+            for table in (self.subs, self.counts, self.history, self.last, self.values):
+                table.pop(topic, None)
+
+    def received(self, topic, message, data):
+        count = self.counts[topic]
+        count[0] += 1
+        count[1] += len(data)
+        self.last[topic] = (time.monotonic(), message, data)
+
+    def stats(self):
+        from rclpy.serialization import deserialize_message
+        from rosidl_runtime_py import message_to_yaml
+        now, result = time.monotonic(), {}
+        for topic, (count, size) in self.counts.items():
+            history = self.history.setdefault(topic, [])
+            history.append((now, count, size))
+            del history[:-WINDOW - 1]
+            t0, c0, s0 = history[0]
+            span = now - t0
+            at, message, data = self.last.get(topic, (None, None, None))
+            if data is not None and self.values.get(topic, (None,))[0] != at:
+                text = f'({len(data)} bytes, not shown)'
+                if len(data) <= MAX_PREVIEW_BYTES:
+                    text = message_to_yaml(deserialize_message(data, message), truncate_length=6)
+                self.values[topic] = (at, text[:1500])
+            result[topic.replace('/_action/feedback', '')] = {
+                'hz': round((count - c0) / span, 1) if span else 0.0,
+                'bps': round((size - s0) / span) if span else 0,
+                'age': round(now - at, 1) if at else None,
+                'value': self.values[topic][1] if at else None}
+        return result
+
+    def tick(self):
+        nodes = {}
+        for name, namespace in self.node.get_node_names_and_namespaces():
+            if name.startswith(('_', 'transform_listener_impl')):
+                continue
+            full = namespace.rstrip('/') + '/' + name
+            try:
+                nodes[full] = self.endpoints(name, namespace)
+            except Exception:  # the node left between the two calls
+                continue
+        self.watch()
+        own = self.node.get_publisher_names_and_types_by_node(
+            self.node.get_name(), self.node.get_namespace())
+        print(json.dumps({'nodes': nodes, 'topics': self.stats(),
+                          'own_publishers': [t for t, _ in own]}, allow_nan=False), flush=True)
+
+
+def main():
+    import rclpy
+    os.nice(10)
+    rclpy.init()
+    listener = Listener()
+
+    def exit_with_parent():
+        sys.stdin.read()
+        os._exit(0)
+
+    threading.Thread(target=exit_with_parent, daemon=True).start()
+    rclpy.spin(listener.node)
+
+
+if __name__ == '__main__':
+    main()

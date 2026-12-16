@@ -1,0 +1,138 @@
+{
+  "roles": {
+    "sensor": "Sensors", "localization": "Localization", "planning": "Navigation",
+    "mission": "Mission", "control": "Motion control", "safety": "Safety",
+    "comms": "Operator & radio", "sim": "Simulation", "other": "Other"
+  },
+  "nodes": {
+    "bring_up/diff_drive_controller": {"role": "control", "doc": "Turns velocity commands into wheel speeds and drives the four ODrive motor controllers over USB. Stops the motors if the e-stop is engaged, if commands stop arriving, or if an ODrive drops off."},
+    "bring_up/e_stop": {"role": "safety"},
+    "bring_up/ultrasonic_estop": {"role": "safety"},
+    "bring_up/gps_monitor": {"role": "safety"},
+    "bring_up/ps4_teleop": {"role": "comms"},
+    "bring_up/meshtastic_bridge": {"role": "comms"},
+    "bring_up/mission_manager": {"role": "mission"},
+    "bring_up/bno085_imu": {"role": "sensor"},
+    "bring_up/fake_robot": {"role": "sim"},
+    "bring_up/fake_beacon": {"role": "sim"},
+    "beacon_pkg/beacon_goalpose": {"role": "mission"},
+    "ultrasonic_pkg/ultrasonic_publisher": {"role": "sensor", "doc": "Reads the three front ultrasonic sensors from the Arduino over USB and publishes each distance."},
+    "rplidar_ros/rplidar_node": {"role": "sensor", "doc": "Driver for the RPLIDAR laser scanner. Publishes one distance scan per rotation."},
+    "mpu9250driver/mpu9250driver": {"role": "sensor", "doc": "Driver for the MPU-9250/6050 motion sensor on I2C. Publishes acceleration, rotation rate and an estimated orientation."},
+    "rf2o_laser_odometry/rf2o_laser_odometry_node": {"role": "localization", "doc": "Estimates how the robot moved by comparing consecutive laser scans (laser odometry)."},
+
+    "joy/joy_node": {"role": "comms", "doc": "Reads the game controller and publishes its axes and buttons.", "endpoints": [
+      {"kind": "pub", "topic": "joy", "type": "sensor_msgs/msg/Joy"}]},
+    "teleop_twist_keyboard/teleop_twist_keyboard": {"role": "comms", "doc": "Drives the robot from a keyboard.", "endpoints": [
+      {"kind": "pub", "topic": "cmd_vel", "type": "geometry_msgs/msg/Twist"}]},
+    "twist_mux/twist_mux": {"role": "control", "doc": "Chooses between velocity sources. Of the inputs that are still sending, the one with the highest priority is passed on.", "endpoints": [
+      {"kind": "sub", "param": "topics\\..*\\.topic", "type": "geometry_msgs/msg/Twist"},
+      {"kind": "sub", "param": "locks\\..*\\.topic", "type": "std_msgs/msg/Bool"},
+      {"kind": "pub", "topic": "cmd_vel_out", "type": "geometry_msgs/msg/Twist"}]},
+    "nmea_navsat_driver/nmea_serial_driver": {"role": "sensor", "doc": "Reads NMEA sentences from a GPS receiver on a serial port and publishes position fixes.", "endpoints": [
+      {"kind": "pub", "topic": "fix", "type": "sensor_msgs/msg/NavSatFix"}]},
+    "robot_localization/ekf_node": {"role": "localization", "doc": "Extended Kalman filter: fuses odometry and IMU readings into one smooth estimate of position and speed. Which inputs it uses comes from its parameters.", "endpoints": [
+      {"kind": "sub", "param": "odom\\d+", "type": "nav_msgs/msg/Odometry"},
+      {"kind": "sub", "param": "imu\\d+", "type": "sensor_msgs/msg/Imu"},
+      {"kind": "sub", "param": "pose\\d+", "type": "geometry_msgs/msg/PoseWithCovarianceStamped"},
+      {"kind": "sub", "param": "twist\\d+", "type": "geometry_msgs/msg/TwistWithCovarianceStamped"},
+      {"kind": "pub", "topic": "/odometry/filtered", "type": "nav_msgs/msg/Odometry"},
+      {"kind": "pub", "topic": "/tf", "type": "tf2_msgs/msg/TFMessage", "unless": {"publish_tf": false}}]},
+    "robot_localization/navsat_transform_node": {"role": "localization", "doc": "Converts GPS latitude and longitude into metres on the robot's map, and offers the /fromLL service that does the same for any GPS point.", "endpoints": [
+      {"kind": "sub", "topic": "/gps/fix", "type": "sensor_msgs/msg/NavSatFix"},
+      {"kind": "sub", "topic": "/imu", "type": "sensor_msgs/msg/Imu", "unless": {"use_odometry_yaw": true}},
+      {"kind": "sub", "topic": "/odometry/filtered", "type": "nav_msgs/msg/Odometry"},
+      {"kind": "pub", "topic": "/odometry/gps", "type": "nav_msgs/msg/Odometry"},
+      {"kind": "srv", "topic": "/fromLL", "type": "robot_localization/srv/FromLL"}]},
+    "robot_state_publisher/robot_state_publisher": {"role": "localization", "doc": "Publishes where each part of the robot is relative to its base, from the URDF model.", "endpoints": [
+      {"kind": "sub", "topic": "joint_states", "type": "sensor_msgs/msg/JointState"},
+      {"kind": "pub", "topic": "robot_description", "type": "std_msgs/msg/String"},
+      {"kind": "pub", "topic": "/tf", "type": "tf2_msgs/msg/TFMessage"},
+      {"kind": "pub", "topic": "/tf_static", "type": "tf2_msgs/msg/TFMessage"}]},
+    "joint_state_publisher/joint_state_publisher": {"role": "localization", "doc": "Publishes default positions for the model's movable joints, such as wheels.", "endpoints": [
+      {"kind": "sub", "topic": "robot_description", "type": "std_msgs/msg/String"},
+      {"kind": "pub", "topic": "joint_states", "type": "sensor_msgs/msg/JointState"}]},
+    "joint_state_publisher_gui/joint_state_publisher_gui": {"role": "localization", "doc": "Window with sliders for moving the model's joints by hand.", "endpoints": [
+      {"kind": "sub", "topic": "robot_description", "type": "std_msgs/msg/String"},
+      {"kind": "pub", "topic": "joint_states", "type": "sensor_msgs/msg/JointState"}]},
+    "slam_toolbox/async_slam_toolbox_node": {"role": "localization", "doc": "Builds a map from laser scans while tracking the robot's position in it.", "endpoints": [
+      {"kind": "sub", "param": "scan_topic", "topic": "/scan", "type": "sensor_msgs/msg/LaserScan"},
+      {"kind": "sub", "topic": "/tf", "type": "tf2_msgs/msg/TFMessage"},
+      {"kind": "pub", "topic": "/map", "type": "nav_msgs/msg/OccupancyGrid"},
+      {"kind": "pub", "topic": "/tf", "type": "tf2_msgs/msg/TFMessage"}]},
+    "nav2_map_server/map_server": {"role": "localization", "doc": "Loads a saved map and publishes it.", "endpoints": [
+      {"kind": "pub", "topic": "map", "type": "nav_msgs/msg/OccupancyGrid"}]},
+    "nav2_lifecycle_manager/lifecycle_manager": {"role": "planning", "doc": "Starts the navigation nodes in order and shuts them down if one stops responding. It carries no robot signals itself."},
+    "tf2_ros/static_transform_publisher": {"role": "localization", "doc": "Publishes one fixed position relationship between two frames.", "endpoints": [
+      {"kind": "pub", "topic": "/tf_static", "type": "tf2_msgs/msg/TFMessage"}]},
+
+    "nav2_bt_navigator/bt_navigator": {"role": "planning", "aliases": ["/bt_navigator_navigate_to_pose_rclcpp_node", "/bt_navigator_navigate_through_poses_rclcpp_node"], "doc": "Runs the navigation behavior tree: takes a goal, asks the planner for a path and the controller to follow it, and triggers recoveries when stuck.", "endpoints": [
+      {"kind": "act_srv", "topic": "navigate_to_pose", "type": "nav2_msgs/action/NavigateToPose"},
+      {"kind": "act_cli", "topic": "compute_path_to_pose", "type": "nav2_msgs/action/ComputePathToPose"},
+      {"kind": "act_cli", "topic": "follow_path", "type": "nav2_msgs/action/FollowPath"},
+      {"kind": "sub", "topic": "goal_update", "type": "geometry_msgs/msg/PoseStamped", "note": "Read by the GoalUpdater step of the behavior tree"},
+      {"kind": "sub", "topic": "goal_pose", "type": "geometry_msgs/msg/PoseStamped"},
+      {"kind": "sub", "param": "odom_topic", "topic": "odom", "type": "nav_msgs/msg/Odometry"}]},
+    "nav2_planner/planner_server": {"role": "planning", "aliases": ["/global_costmap/global_costmap"], "doc": "Finds a path to the goal across the global costmap (obstacles over the whole area).", "endpoints": [
+      {"kind": "act_srv", "topic": "compute_path_to_pose", "type": "nav2_msgs/action/ComputePathToPose"},
+      {"kind": "sub", "hosted": "global_costmap", "param": "\\w+\\.\\w+\\.topic", "type": "sensor_msgs/msg/LaserScan", "note": "Obstacles for the global costmap"},
+      {"kind": "sub", "topic": "/map", "hosted": "global_costmap", "unless": {"static_layer.enabled": false}, "type": "nav_msgs/msg/OccupancyGrid"},
+      {"kind": "pub", "topic": "plan", "type": "nav_msgs/msg/Path"}]},
+    "nav2_controller/controller_server": {"role": "planning", "aliases": ["/local_costmap/local_costmap"], "doc": "Follows the planned path: many times a second it picks a speed and turn rate that stay on the path and clear of nearby obstacles.", "endpoints": [
+      {"kind": "act_srv", "topic": "follow_path", "type": "nav2_msgs/action/FollowPath"},
+      {"kind": "sub", "hosted": "local_costmap", "param": "\\w+\\.\\w+\\.topic", "type": "sensor_msgs/msg/LaserScan", "note": "Obstacles for the local costmap"},
+      {"kind": "sub", "param": "odom_topic", "topic": "odom", "type": "nav_msgs/msg/Odometry"},
+      {"kind": "pub", "topic": "cmd_vel", "type": "geometry_msgs/msg/Twist"}]},
+    "nav2_smoother/smoother_server": {"role": "planning", "doc": "Rounds off a planned path on request. Only used if the behavior tree asks for it.", "endpoints": [
+      {"kind": "act_srv", "topic": "smooth_path", "type": "nav2_msgs/action/SmoothPath"}]},
+    "nav2_behaviors/behavior_server": {"role": "planning", "doc": "Runs recovery moves such as spinning, backing up or waiting when navigation is stuck.", "endpoints": [
+      {"kind": "act_srv", "topic": "spin", "type": "nav2_msgs/action/Spin"},
+      {"kind": "act_srv", "topic": "backup", "type": "nav2_msgs/action/BackUp"},
+      {"kind": "act_srv", "topic": "wait", "type": "nav2_msgs/action/Wait"},
+      {"kind": "pub", "topic": "cmd_vel", "type": "geometry_msgs/msg/Twist"}]},
+    "nav2_waypoint_follower/waypoint_follower": {"role": "planning", "doc": "Visits a list of goals one after another by calling the navigator.", "endpoints": [
+      {"kind": "act_srv", "topic": "follow_waypoints", "type": "nav2_msgs/action/FollowWaypoints"},
+      {"kind": "act_cli", "topic": "navigate_to_pose", "type": "nav2_msgs/action/NavigateToPose"}]},
+    "nav2_velocity_smoother/velocity_smoother": {"role": "control", "doc": "Limits how fast the commanded speed may change, so the robot doesn't jerk.", "endpoints": [
+      {"kind": "sub", "topic": "cmd_vel", "type": "geometry_msgs/msg/Twist"},
+      {"kind": "sub", "param": "odom_topic", "when": {"feedback": "CLOSED_LOOP"}, "type": "nav_msgs/msg/Odometry"},
+      {"kind": "pub", "topic": "cmd_vel_smoothed", "type": "geometry_msgs/msg/Twist"}]},
+
+    "ros_gz_bridge/parameter_bridge": {"role": "sim", "doc": "Carries topics between Gazebo and ROS."},
+    "ros_gz_sim/create": {"role": "sim", "doc": "Places the robot model in the Gazebo world, then exits.", "endpoints": [
+      {"kind": "sub", "topic": "robot_description", "type": "std_msgs/msg/String"}]},
+    "rviz2/rviz2": {"role": "other", "doc": "3D viewer. Only watches."},
+    "foxglove_bridge/foxglove_bridge": {"role": "other", "doc": "Lets the Foxglove web viewer connect to ROS topics."}
+  },
+  "topics": {
+    "/scan": "Laser scan: distance to the nearest obstacle at each angle.",
+    "/joy": "Game controller axes and buttons.",
+    "/e_stop": "True while the robot must stay stopped. Repeated constantly, so silence also stops the motors.",
+    "/cmd_vel": "Speed and turn rate requested by autonomous navigation.",
+    "/cmd_vel_nav": "Navigation's velocity command before smoothing.",
+    "/cmd_vel_joy": "Speed and turn rate requested by the joystick.",
+    "/cmd_vel_mux": "The velocity command twist_mux picked. The joystick wins over navigation.",
+    "/cmd_vel_safe": "The command after the ultrasonic check. This is what the motors obey.",
+    "/imu/data": "Orientation, rotation rate and acceleration.",
+    "/odom_rf2o": "Movement estimated from laser scans alone.",
+    "/odometry/local": "Smooth position estimate used by navigation. Drifts slowly.",
+    "/odometry/global": "Position estimate corrected by GPS.",
+    "/odometry/gps": "The robot's GPS position converted to metres on the map.",
+    "/gps/robot/fix": "The robot's own GPS position.",
+    "/gps/beacon/fix": "The beacon's GPS position: what the robot follows.",
+    "/home/fix": "The home station's GPS position, received by radio.",
+    "/beacon/goal": "Where to drive to reach the beacon, on the map.",
+    "/home/goal": "Where to drive to reach the home station, on the map.",
+    "/goal_update": "The target currently being pursued. Moves the running navigation goal.",
+    "/station/command": "Mode command: follow, home, stop or status.",
+    "/robot/status": "One-line status text sent back to the station.",
+    "/fromLL": "Converts a latitude/longitude into map coordinates.",
+    "/navigate_to_pose": "Drive to this pose. Runs until it arrives, fails or is cancelled.",
+    "/compute_path_to_pose": "Request for a path to a pose.",
+    "/follow_path": "Request to drive along a path.",
+    "/plan": "The planned path.",
+    "/map": "The occupancy map: free, blocked and unknown cells.",
+    "/tf": "Moving position relationships between frames, such as map to robot.",
+    "/tf_static": "Fixed position relationships, such as robot base to lidar."
+  }
+}
