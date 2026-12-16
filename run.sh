@@ -8,6 +8,8 @@ args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
   [ "${args[i]}" = --ws ] && ws="${args[i+1]}"
 done
+# The robot's programs talk on this computer only. ROS's setup would switch that off if unset.
+export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
 [ -f /opt/ros/humble/setup.bash ] || { echo "ROS 2 Humble not found in /opt/ros/humble" >&2; exit 1; }
 source /opt/ros/humble/setup.bash
 # The built workspace is only needed to decode custom message types.

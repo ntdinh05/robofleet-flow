@@ -191,3 +191,5 @@ dialog pre { font: 12px/1.4 ui-monospace, monospace; background: var(--page); pa
 #pad.offline svg { opacity: .45; }
 #pad.replay dl, #pad.replay #pad-body p { display: none; }
 #pad.replay svg { max-width: 250px; }
+#pad #pad-pressed { white-space: pre-line; min-height: 40px; margin: 0 0 6px; padding: 0 6px; }
+#pad-pressed::first-line { font-weight: 600; }

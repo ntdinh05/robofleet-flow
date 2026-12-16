@@ -35,6 +35,20 @@ export function describe(pad) {
   return out('The robot can move. Hold R1 and press R2 to drive. Cross stops it.');
 }
 
+const NAMES = { square: 'Square', cross: 'Cross', circle: 'Circle', triangle: 'Triangle', l1: 'L1', r1: 'R1', l2: 'L2', r2: 'R2',
+  share: 'Share', options: 'Options', l3: 'Left stick click', r3: 'Right stick click', ps: 'PS', touchpad: 'Touchpad',
+  up: 'D-pad ↑', down: 'D-pad ↓', left: 'D-pad ←', right: 'D-pad →' };
+const DOES = { cross: 'stop', options: 'release the e-stop', r1: 'hold to move', r2: 'forward, with R1', l2: 'backward, with R1',
+  up: 'drive faster', down: 'drive slower', right: 'turn faster', left: 'turn slower' };
+// L2 and R2 are also buttons 6 and 7, which is what a press of them is reported as.
+const BY_INDEX = Object.fromEntries([...Object.entries(BUTTON), ['l2', 6], ['r2', 7]].map(([name, i]) => [i, name]));
+const keyOf = key => BY_INDEX[key] ?? key;
+
+export function pressName(key) {
+  const name = keyOf(key);
+  return `${NAMES[name] ?? `Button ${key}`}: ${DOES[name] ?? 'does nothing'}`;
+}
+
 // ---------------------------------------------------------------- drawing
 
 function make(tag, attrs = {}, ...children) {
@@ -113,7 +127,9 @@ export function setUpPad() {
   const note = document.createElement('p');
   note.className = 'muted';
   note.textContent = 'Released but it won’t drive? Press Cross, then Options. That clears a motor fault.';
-  $('pad-body').replaceChildren(drawPad(), list, note);
+  const pressed = document.createElement('p');
+  pressed.id = 'pad-pressed';
+  $('pad-body').replaceChildren(drawPad(), pressed, list, note);
   const show = open => {
     $('pad').hidden = !open;
     $('estop').setAttribute('aria-expanded', open);
@@ -126,12 +142,34 @@ export function setUpPad() {
   showPad(null);
 }
 
+// Light up new presses for a moment even if the button is already let go.
+const flashing = new Map();
+let seen = null;
+
+function showPressed(recent, connected) {
+  const last = recent.at(-1)?.[0] ?? 0;
+  if (seen !== null && last >= seen) {
+    for (const [n, key] of recent) {
+      if (n <= seen) continue;
+      const name = { l3: 'leftStick', r3: 'steer' }[keyOf(key)] ?? keyOf(key);
+      clearTimeout(flashing.get(name));
+      flashing.set(name, setTimeout(() => { flashing.delete(name); parts[name]?.classList.remove('on'); }, 350));
+    }
+  }
+  seen = connected ? last : null;
+  const [newest, ...older] = recent.map(([, key]) => key).reverse();
+  const text = newest === undefined ? (connected ? 'Press any button to see it here.' : '')
+    : `Just pressed ${pressName(newest)}` + (older.length ? `\nBefore that: ${older.map(k => pressName(k).split(':')[0]).join(', ')}` : '');
+  if ($('pad-pressed').textContent !== text) $('pad-pressed').textContent = text;
+}
+
 const ICON = { stopped: '■', released: '▶', unknown: '?' };
 
 // lost: the page itself stopped hearing from the robot, so nothing on it can be trusted.
 // replay: this is a recording, and must not be mistaken for the robot as it is now.
-export function showPad(pad, { lost = false, replay = false } = {}) {
+export function showPad(pad, { lost = false, replay = false, old = false } = {}) {
   const now = lost ? { state: 'unknown', title: 'E-stop: unknown', next: [], hint: 'This page lost its connection to the robot. It can’t tell you if the robot is stopped. Use Cross on the controller to stop it.' } : describe(pad);
+  if (old) now.hint = 'The viewer program is out of date and sends no controller data. Stop it and start it again.';
   const chip = $('estop'), title = `${ICON[now.state]} ${replay ? 'Replay, ' : ''}${replay ? now.title.replace('E-stop', 'e-stop') : now.title}`;
   if (chip.textContent !== title) chip.textContent = title;
   chip.className = $('pad-state').className = now.state;
@@ -149,8 +187,9 @@ export function showPad(pad, { lost = false, replay = false } = {}) {
   on.right = axis('dpadX') < -0.5;
   on.steer = Math.abs(axis('steer')) > 0.1 || on.r3;
   on.leftStick = Math.hypot(axis('leftX'), axis('leftY')) > 0.1 || on.l3;
+  showPressed(lost || replay ? [] : pad?.pressed ?? [], Boolean(joy));
   for (const [name, g] of Object.entries(parts)) {
-    g.classList.toggle('on', Boolean(on[name]));
+    g.classList.toggle('on', Boolean(on[name]) || flashing.has(name));
     g.classList.toggle('next', now.next.includes(name));
   }
   for (const { row, names } of keys) {

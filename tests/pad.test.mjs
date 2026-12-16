@@ -55,3 +55,11 @@ test('driving input while stopped still says stopped', () => {
 test('R1 held shows what to add', () => {
   assert.deepEqual(describe(pad({ pressed: [5] })).next, ['r2', 'l2', 'steer']);
 });
+
+test('presses are named, with what they do', async () => {
+  const { pressName } = await import('../web/pad.js');
+  assert.equal(pressName(1), 'Cross: stop');
+  assert.equal(pressName('up'), 'D-pad ↑: drive faster');
+  assert.equal(pressName(2), 'Circle: does nothing');
+  assert.equal(pressName(40), 'Button 40: does nothing');
+});

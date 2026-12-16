@@ -598,11 +598,14 @@ function connect() {
     const { connected, stats, recorder } = JSON.parse(e.data);
     Object.assign(state, { connected, stats, recorder, analysing: false, lost: false });
     showRecorder();
+    if ($('domain').value !== 'off' && ++withoutPad > 3) showPad(null, { old: true });
     if (!state.graph) return;
     refreshNumbers();
   });
+  let withoutPad = 0; // the page's files can be newer than the running server
   source.addEventListener('pad', e => {
     heard = Date.now();
+    withoutPad = 0;
     showPad(JSON.parse(e.data));
   });
   source.addEventListener('status', () => { state.analysing = true; if (state.graph) updateLive(); });

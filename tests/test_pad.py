@@ -90,3 +90,21 @@ def test_buttons_on_the_page_match_the_robot_code():
         assert page_index(name) == int(re.search(rf'{code}\s*= (\d+)', teleop)[1]), name
     for name, code in {'cross': 'stop_button', 'options': 'reset_button'}.items():
         assert page_index(name) == int(re.search(rf"'{code}', (\d+)", e_stop)[1]), name
+
+
+def test_every_press_is_kept_even_when_shorter_than_a_screen_update():
+    from flow.live import Presses
+    p, idle = Presses(), [0.0] * 8
+    p.update(idle, [0] * 14)
+    p.update(idle, [int(i == 1) for i in range(14)])
+    p.update(idle, [0] * 14)
+    p.update([0.0] * 7 + [1.0], [0] * 14)
+    p.update([0.0] * 7 + [1.0], [0] * 14)  # still held: not a second press
+    assert p.recent == [[1, 1], [2, 'up']]
+
+
+def test_buttons_already_held_at_the_start_are_not_new_presses():
+    from flow.live import Presses
+    p = Presses()
+    p.update([0.0] * 8, [1] * 14)
+    assert p.recent == []

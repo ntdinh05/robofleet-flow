@@ -125,6 +125,24 @@ def pad_state(latest):
     return state
 
 
+class Presses:
+    """Remembers the latest presses, so a quick tap between two updates still shows."""
+
+    def __init__(self):
+        self.count, self.held, self.recent = 0, None, []
+
+    def update(self, axes, buttons):
+        held = {i for i, b in enumerate(buttons) if b}
+        x, y = axes[6:8] if len(axes) >= 8 else (0.0, 0.0)
+        held |= {name for name, on in (('up', y > 0.5), ('down', y < -0.5),
+                                       ('left', x > 0.5), ('right', x < -0.5)) if on}
+        if self.held is not None:
+            for key in sorted(held - self.held, key=str):
+                self.count += 1
+                self.recent = [*self.recent, [self.count, key]][-5:]
+        self.held = held
+
+
 def endpoints(node, name, namespace):
     """Everything one running node sends, receives, offers and calls."""
     from rclpy.action import (get_action_client_names_and_types_by_node,
@@ -169,7 +187,7 @@ class Listener:
             '_flow_viewer', enable_rosout=False, start_parameter_services=False)
         self.subs, self.counts, self.history = {}, {}, {}
         self.last, self.values = {}, {}
-        self.pad, self.pad_at = None, 0.0
+        self.pad, self.pad_at, self.presses = None, 0.0, Presses()
         self.node.create_timer(PERIOD, self.tick)
         self.node.create_timer(PAD_PERIOD, self.tick_pad)
 
@@ -208,6 +226,10 @@ class Listener:
         count[0] += 1
         count[1] += len(data)
         self.last[topic] = (time.monotonic(), message, data)
+        if topic == '/joy':
+            from rclpy.serialization import deserialize_message
+            joy = deserialize_message(data, message)
+            self.presses.update(joy.axes, joy.buttons)
 
     def stats(self):
         from rclpy.serialization import deserialize_message
@@ -241,7 +263,7 @@ class Listener:
             at, message, data = self.last.get(topic, (None, None, None))
             return (now - at, deserialize_message(data, message)) if at else None
 
-        pad = pad_state(latest)
+        pad = {**pad_state(latest), 'pressed': self.presses.recent}
         if pad != self.pad or now - self.pad_at > 0.5:
             self.pad, self.pad_at = pad, now
             print(json.dumps({'pad': pad}), flush=True)
